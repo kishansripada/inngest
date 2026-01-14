@@ -398,6 +398,7 @@ export enum FunctionRunStatus {
   Failed = 'FAILED',
   Queued = 'QUEUED',
   Running = 'RUNNING',
+  Skipped = 'SKIPPED',
 }
 
 export type FunctionRunV2 = {
@@ -2228,6 +2229,14 @@ export type GetEventV2RunsQuery = {
       startedAt: any | null;
       endedAt: any | null;
       function: { __typename?: 'Function'; name: string; slug: string };
+      trace: {
+        __typename?: 'RunTraceSpan';
+        metadata: Array<{
+          __typename?: 'SpanMetadata';
+          kind: any;
+          values: any;
+        }>;
+      } | null;
     }>;
   };
 };
