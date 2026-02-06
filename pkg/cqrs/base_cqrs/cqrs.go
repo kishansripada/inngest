@@ -3252,12 +3252,73 @@ func newSpanRunsQueryBuilder(ctx context.Context, opt cqrs.GetTraceRunOpt) *runs
 		}
 	}
 
-	return &runsQueryBuilder{
+return &runsQueryBuilder{
 		filter:       filter,
 		order:        order,
 		cursor:       reqCursor,
 		cursorLayout: resCursorLayout,
 	}
+}
+
+// buildSpanEventJoinQuery creates a query that JOINs spans with events
+// for CEL filtering that needs event data
+func (w wrapper) buildSpanEventJoinQuery(
+	baseFilter []sq.Expression,
+	celFilters []sq.Expression,
+	order []sqexp.OrderedExpression,
+	limit uint,
+) (*sq.SelectDataset, error) {
+	if w.isPostgres() {
+		return nil, fmt.Errorf("PostgreSQL span-event JOIN queries not yet implemented")
+	}
+
+	dialect := sq.Dialect(w.dialect())
+
+	selectCols := []interface{}{
+		sq.I("spans.run_id"),
+		sq.I("spans.account_id"),
+		sq.I("spans.app_id"),
+		sq.I("spans.function_id"),
+		sq.I("spans.trace_id"),
+		sq.I("spans.dynamic_span_id"),
+		sq.I("spans.start_time"),
+		sq.I("spans.end_time"),
+		sq.I("spans.status"),
+		sq.I("spans.span_id"),
+		sq.I("spans.name"),
+		sq.I("spans.attributes"),
+		sq.I("spans.links"),
+		sq.I("spans.output"),
+		sq.I("spans.event_ids"),
+		sq.I("spans.input"),
+	}
+
+	// SQLite: JOIN via json_each to unnest the event_ids array
+	query := dialect.
+		From(sq.T("spans")).
+		InnerJoin(sq.L("json_each(spans.event_ids) AS je"), sq.On(sq.L("1=1"))).
+		InnerJoin(sq.T("events"), sq.On(sq.L("je.value = events.event_id")))
+
+	allFilters := append(baseFilter, celFilters...)
+
+	q := query.
+		Select(selectCols...).
+		Where(allFilters...).
+		GroupBy(selectCols...).
+		Order(order...)
+
+	// Add LIMIT to avoid loading all rows
+	if limit > 0 {
+		// Fetch limit+1 to detect if there are more pages
+		q = q.Limit(uint(limit + 1))
+	}
+
+	return q, nil
+}
+
+// needsEventJoin checks if CEL expression references event.* fields
+func needsEventJoin(cel string) bool {
+	return strings.Contains(cel, "event.")
 }
 
 func isWaitForEventOutput(o map[string]any) bool {

@@ -368,7 +368,7 @@ func (h *ExpressionHandler) toSQLFilters(ctx context.Context, nodes []*expr.Node
 // - version
 // - timestamp
 //
-// This only applies to events
+// This applies to searching the events table, either by itself or when it is joined to runs for runs CEL search
 func SQLiteConverter(ctx context.Context, n *expr.Node) ([]sq.Expression, error) {
 	filters := []sq.Expression{}
 	if n.HasPredicate() {
@@ -438,6 +438,96 @@ func SQLiteConverter(ctx context.Context, n *expr.Node) ([]sq.Expression, error)
 
 	return filters, nil
 }
+
+// SpanEventSQLiteConverter converts CEL to SQL for runs CEL searches
+func SpanEventSQLiteConverter(ctx context.Context, n *expr.Node) ([]sq.Expression, error) {
+	filters := []sq.Expression{}
+	if !n.HasPredicate() {
+		return filters, nil
+	}
+
+	literal := n.Predicate.Literal
+	ident := n.Predicate.Ident
+	op := n.Predicate.Operator
+
+	// TODO: dev server actually only goes through run/cel.go, but event_cel get used by monorepo
+	// TODO: possibly move all event expression handling to event_cel/cel.go so it does get used by dev server
+
+	// Handle event.data.* (JSON extraction from events table)
+	if strings.HasPrefix(ident, "event.data.") {
+		fieldPath := strings.TrimPrefix(ident, "event.data.")
+		jsonPath := fmt.Sprintf("$.%s", fieldPath)
+		return handleSQLiteJSONFilter("events.event_data", jsonPath, literal, op)
+	}
+
+	// Handle searches on output.*
+	if strings.HasPrefix(ident, "output.") {
+		// Construct a path suitable for use with json_extract, i.e. output.x.y becomes $.x.y
+		fieldPath := strings.TrimPrefix(ident, "output.")
+		jsonPath := fmt.Sprintf("$.%s", fieldPath)
+		return handleSQLiteJSONFilter("spans.output", jsonPath, literal, op)
+	}
+
+	// TODO: are we guaranteed n has event at this point or could it be something else
+	// TODO: rename handle to build
+
+	// Reuse SQLiteConverter for other event.* fields
+	return SQLiteConverter(ctx, n)
+}
+
+func handleSQLiteJSONFilter(column, jsonPath string, literal interface{}, op string) ([]sq.Expression, error) {
+	// TODO:
+	//1. CAST expressions:
+	//sq.Cast(sq.I("column"), "NUMERIC")  // -> CAST("column" AS NUMERIC)
+	//sq.Cast(sq.L("json_extract(output, '$.count')"), "NUMERIC")  // -> CAST(json_extract(output, '$.count') AS NUMERIC)
+	//
+	//2. SQL Functions via Func():
+	//sq.Func("json_extract", sq.I("spans.output"), "$.count")  // -> json_extract("spans"."output", '$.count')
+	//
+	//However, there's no built-in support for PostgreSQL's ->> operator since that's an operator, not a function. For that you'd still need sq.L().
+	jsonExpr := fmt.Sprintf("json_extract(%s, '%s')", column, jsonPath)
+
+	switch v := literal.(type) {
+	case string:
+		return handleStringOp(jsonExpr, v, op)
+	case int64:
+		numExpr := fmt.Sprintf("CAST(%s AS NUMERIC)", jsonExpr)
+		return handleNumericOp(numExpr, v, op)
+	case float64:
+		numExpr := fmt.Sprintf("CAST(%s AS NUMERIC)", jsonExpr)
+		return handleNumericOp(numExpr, v, op)
+	}
+	return nil, fmt.Errorf("unsupported literal type: %T", literal)
+}
+
+func handleStringOp(expr string, value string, op string) ([]sq.Expression, error) {
+	switch op {
+	case operators.Equals:
+		return []sq.Expression{sq.L(expr).Eq(value)}, nil
+	case operators.NotEquals:
+		return []sq.Expression{sq.L(expr).Neq(value)}, nil
+	}
+	return nil, fmt.Errorf("unsupported string operator: %s", op)
+}
+
+func handleNumericOp(expr string, value interface{}, op string) ([]sq.Expression, error) {
+	switch op {
+	case operators.Equals:
+		return []sq.Expression{sq.L(expr).Eq(value)}, nil
+	case operators.NotEquals:
+		return []sq.Expression{sq.L(expr).Neq(value)}, nil
+	case operators.Greater:
+		return []sq.Expression{sq.L(expr).Gt(value)}, nil
+	case operators.GreaterEquals:
+		return []sq.Expression{sq.L(expr).Gte(value)}, nil
+	case operators.Less:
+		return []sq.Expression{sq.L(expr).Lt(value)}, nil
+	case operators.LessEquals:
+		return []sq.Expression{sq.L(expr).Lte(value)}, nil
+	}
+	return nil, fmt.Errorf("unsupported numeric operator: %s", op)
+}
+
 // SpanEventPostgresConverter converts CEL to SQL for runs CEL searches (PostgreSQL)
 // TODO: implement PostgreSQL support
 func SpanEventPostgresConverter(ctx context.Context, n *expr.Node) ([]sq.Expression, error) {
