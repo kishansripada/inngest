@@ -439,6 +439,83 @@ func SQLiteConverter(ctx context.Context, n *expr.Node) ([]sq.Expression, error)
 	return filters, nil
 }
 
+// PostgresConverter creates filters for database queries in PostgreSQL (events table, no table qualification)
+func PostgresConverter(ctx context.Context, n *expr.Node) ([]sq.Expression, error) {
+	filters := []sq.Expression{}
+	if n.HasPredicate() {
+		literal := n.Predicate.Literal
+
+		switch n.Predicate.Ident {
+		case "event.id":
+			id, ok := literal.(string)
+			if !ok {
+				return nil, fmt.Errorf("expects 'event.id' to be a string: %v", literal)
+			}
+			switch n.Predicate.Operator {
+			case operators.Equals:
+				filters = append(filters, sq.C("event_id").Eq(id))
+			case operators.NotEquals:
+				filters = append(filters, sq.C("event_id").Neq(id))
+			}
+		case "event.name":
+			name, ok := literal.(string)
+			if !ok {
+				return nil, fmt.Errorf("expects 'event.name' to be a string: %v", literal)
+			}
+			switch n.Predicate.Operator {
+			case operators.Equals:
+				filters = append(filters, sq.C("event_name").Eq(name))
+			case operators.NotEquals:
+				filters = append(filters, sq.C("event_name").Neq(name))
+			}
+		case "event.ts":
+			ts, ok := literal.(int64)
+			if !ok {
+				return nil, fmt.Errorf("expects 'event.ts' to be an integer: %v", literal)
+			}
+			var f sq.Expression
+			field := "event_ts"
+
+			switch n.Predicate.Operator {
+			case operators.Greater:
+				f = sq.C(field).Gt(ts)
+			case operators.GreaterEquals:
+				f = sq.C(field).Gte(ts)
+			case operators.Equals:
+				f = sq.C(field).Eq(ts)
+			case operators.Less:
+				f = sq.C(field).Lt(ts)
+			case operators.LessEquals:
+				f = sq.C(field).Lte(ts)
+			case operators.NotEquals:
+				f = sq.C(field).Neq(ts)
+			}
+			if f != nil {
+				filters = append(filters, f)
+			}
+		case "event.v":
+			v, ok := literal.(string)
+			if !ok {
+				return nil, fmt.Errorf("expects 'event.v' to be a string: %v", literal)
+			}
+			switch n.Predicate.Operator {
+			case operators.Equals:
+				filters = append(filters, sq.C("event_v").Eq(v))
+			case operators.NotEquals:
+				filters = append(filters, sq.C("event_v").Neq(v))
+			}
+		default:
+			// Handle event.data.* (JSON extraction from events table using PostgreSQL syntax)
+			if strings.HasPrefix(n.Predicate.Ident, "event.data.") {
+				fieldPath := strings.TrimPrefix(n.Predicate.Ident, "event.data.")
+				return handlePostgresJSONFilter("(event_data::jsonb)", fieldPath, literal, n.Predicate.Operator)
+			}
+		}
+	}
+
+	return filters, nil
+}
+
 // SpanEventSQLiteConverter converts CEL to SQL for runs CEL searches
 func SpanEventSQLiteConverter(ctx context.Context, n *expr.Node) ([]sq.Expression, error) {
 	filters := []sq.Expression{}
@@ -557,7 +634,94 @@ func handleNumericOp(expr string, value interface{}, op string) ([]sq.Expression
 }
 
 // SpanEventPostgresConverter converts CEL to SQL for runs CEL searches (PostgreSQL)
-// TODO: implement PostgreSQL support
 func SpanEventPostgresConverter(ctx context.Context, n *expr.Node) ([]sq.Expression, error) {
-	return nil, fmt.Errorf("PostgreSQL CEL filtering not yet implemented")
+	filters := []sq.Expression{}
+	if !n.HasPredicate() {
+		return filters, nil
+	}
+
+	literal := n.Predicate.Literal
+	ident := n.Predicate.Ident
+	op := n.Predicate.Operator
+
+	// Handle event.data.* (VARCHAR column needs cast to JSONB)
+	if strings.HasPrefix(ident, "event.data.") {
+		fieldPath := strings.TrimPrefix(ident, "event.data.")
+		// event_data is VARCHAR, so we need to cast to jsonb first
+		// Use NULLIF to handle empty strings which would fail the cast
+		return handlePostgresJSONFilter("(NULLIF(events.event_data, '')::jsonb)", fieldPath, literal, op)
+	}
+
+	// Handle output.* (JSONB extraction from spans table)
+	// Output is stored as double-encoded JSON (a JSON string containing {"data": ...} or {"error": ...})
+	if strings.HasPrefix(ident, "output.") {
+		fieldPath := strings.TrimPrefix(ident, "output.")
+		return handlePostgresOutputFilter(fieldPath, literal, op)
+	}
+
+	// Reuse PostgresConverter for other event.* fields
+	return PostgresConverter(ctx, n)
+}
+
+// handlePostgresOutputFilter searches both 'data' and 'error' paths for output.* CEL expressions
+// since output can be {"data": ...} for success or {"error": ...} for errors.
+func handlePostgresOutputFilter(fieldPath string, literal interface{}, op string) ([]sq.Expression, error) {
+	// Output is stored as double-encoded JSON (a JSON string)
+	// We parse twice: first to get the string, then to get the actual object
+	dataColumn := "(((spans.output::jsonb)#>>'{}')::jsonb->'data')"
+	errorColumn := "(((spans.output::jsonb)#>>'{}')::jsonb->'error')"
+
+	dataFilters, err := handlePostgresJSONFilter(dataColumn, fieldPath, literal, op)
+	if err != nil {
+		return nil, err
+	}
+	errorFilters, err := handlePostgresJSONFilter(errorColumn, fieldPath, literal, op)
+	if err != nil {
+		return nil, err
+	}
+
+	// Match if either data.field or error.field matches
+	dataFilter := sq.And(dataFilters...)
+	errorFilter := sq.And(errorFilters...)
+	return []sq.Expression{sq.Or(dataFilter, errorFilter)}, nil
+}
+
+func handlePostgresJSONFilter(column, fieldPath string, literal interface{}, op string) ([]sq.Expression, error) {
+	// Add NOT NULL check to prevent JSONB extraction from failing
+	notNullCheck := sq.L(fmt.Sprintf("%s IS NOT NULL", column))
+	// Postgres: use #>> for path traversal to handle nested fields (e.g., "foo.bar" -> '{foo,bar}')
+	// Convert dot-notation path to PostgreSQL array path format
+	pathParts := strings.Split(fieldPath, ".")
+	pgPath := fmt.Sprintf("{%s}", strings.Join(pathParts, ","))
+	jsonExpr := fmt.Sprintf("%s#>>'%s'", column, pgPath)
+
+	var filters []sq.Expression
+	var err error
+
+	switch v := literal.(type) {
+	case string:
+		filters, err = handleStringOp(jsonExpr, v, op)
+	case int64:
+		numExpr := fmt.Sprintf("(%s)::numeric", jsonExpr)
+		filters, err = handleNumericOp(numExpr, v, op)
+	case float64:
+		numExpr := fmt.Sprintf("(%s)::numeric", jsonExpr)
+		filters, err = handleNumericOp(numExpr, v, op)
+	case bool:
+		// PostgreSQL JSONB stores booleans as 'true'/'false' strings when extracted with #>>
+		boolStr := "false"
+		if v {
+			boolStr = "true"
+		}
+		filters, err = handleStringOp(jsonExpr, boolStr, op)
+	default:
+		return nil, fmt.Errorf("unsupported literal type: %T", literal)
+	}
+
+	if err != nil {
+		return nil, err
+	}
+
+	// Prepend the NOT NULL check
+	return append([]sq.Expression{notNullCheck}, filters...), nil
 }

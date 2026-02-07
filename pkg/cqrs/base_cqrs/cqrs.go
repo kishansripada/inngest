@@ -2855,6 +2855,14 @@ func (w wrapper) GetSpanRuns(ctx context.Context, opt cqrs.GetTraceRunOpt) ([]*c
 	filter := builder.filter
 	resCursorLayout := builder.cursorLayout
 	// Define columns once for consistent query structure
+	// event_ids: SQLite uses MAX(text), PostgreSQL casts JSONB to text first (no MAX for JSONB)
+	var eventIdsExpr sqexp.Expression
+	if w.isPostgres() {
+		eventIdsExpr = sq.L("MAX(spans.event_ids::text)").As("event_ids")
+	} else {
+		eventIdsExpr = sq.L("MAX(spans.event_ids)").As("event_ids")
+	}
+
 	selectCols := []interface{}{
 		"spans.run_id",
 		"spans.dynamic_span_id",
@@ -2868,7 +2876,7 @@ func (w wrapper) GetSpanRuns(ctx context.Context, opt cqrs.GetTraceRunOpt) ([]*c
 		sq.L(`(SELECT s2.status FROM spans s2
 			WHERE s2.run_id = spans.run_id AND s2.dynamic_span_id = spans.dynamic_span_id
 			ORDER BY s2.end_time DESC LIMIT 1)`).As("status"),
-		sq.L("MAX(spans.event_ids)").As("event_ids"),
+		eventIdsExpr,
 	}
 
 	groupByCols := []interface{}{
@@ -2908,11 +2916,21 @@ func (w wrapper) GetSpanRuns(ctx context.Context, opt cqrs.GetTraceRunOpt) ([]*c
 
 	// Conditionally add JOINs for event.* CEL filtering
 	if useJoin {
-		// SQLite: JOIN via json_each to unnest the event_ids array
-		// json_each('') errors with "malformed JSON", so we use NULLIF to convert empty strings
-		// to NULL. json_each(NULL) safely returns no rows.
-		q = q.InnerJoin(sq.L("json_each(NULLIF(spans.event_ids, '')) AS je"), sq.On(sq.L("1=1"))).
-			InnerJoin(sq.L("events"), sq.On(sq.L("je.value = events.event_id")))
+		if w.isPostgres() {
+			// PostgreSQL: jsonb_array_elements_text for unnesting
+			// event_ids is JSONB containing a JSON string (double-encoded), e.g. "[\"uuid\"]" or ""
+			// Extract string with #>>'{}', use NULLIF to handle empty strings, then parse as JSON
+			q = q.InnerJoin(
+				sq.L("jsonb_array_elements_text(NULLIF(spans.event_ids#>>'{}', '')::jsonb) AS eid(event_id)"),
+				sq.On(sq.L("true")),
+			).InnerJoin(sq.T("events"), sq.On(sq.L("eid.event_id = events.event_id")))
+		} else {
+			// SQLite: json_each for unnesting
+			// json_each('') errors with "malformed JSON", so we use NULLIF to convert empty strings
+			// to NULL. json_each(NULL) safely returns no rows.
+			q = q.InnerJoin(sq.L("json_each(NULLIF(spans.event_ids, '')) AS je"), sq.On(sq.L("1=1"))).
+				InnerJoin(sq.L("events"), sq.On(sq.L("je.value = events.event_id")))
+		}
 	}
 
 	// Apply select, filters, group by, order, and limit
@@ -2975,25 +2993,15 @@ func (w wrapper) GetSpanRuns(ctx context.Context, opt cqrs.GetTraceRunOpt) ([]*c
 			return nil, err
 		}
 
-		// Parse times from string format stored by Go's time.Time
-		// Format: "2025-07-13 19:32:24.939517 +0000 UTC m=+3187.022730001"
-		// Strip monotonic clock reading (everything after " m=") before parsing
-		startTimeStr := row.StartTime
-		if idx := strings.Index(startTimeStr, " m="); idx != -1 {
-			startTimeStr = startTimeStr[:idx]
-		}
-		startTime, err := time.Parse("2006-01-02 15:04:05.999999999 -0700 MST", startTimeStr)
+		// Parse times - format differs between SQLite and PostgreSQL
+		startTime, err := w.parseDBTime(row.StartTime)
 		if err != nil {
 			l.Debug("invalid start_time", "start_time", row.StartTime, "error", err)
 			continue
 		}
 		var endTime *time.Time
 		if row.EndTime != nil && *row.EndTime != "" {
-			endTimeStr := *row.EndTime
-			if idx := strings.Index(endTimeStr, " m="); idx != -1 {
-				endTimeStr = endTimeStr[:idx]
-			}
-			if t, err := time.Parse("2006-01-02 15:04:05.999999999 -0700 MST", endTimeStr); err == nil {
+			if t, err := w.parseDBTime(*row.EndTime); err == nil {
 				endTime = &t
 			}
 		}
@@ -3026,8 +3034,17 @@ func (w wrapper) GetSpanRuns(ctx context.Context, opt cqrs.GetTraceRunOpt) ([]*c
 		// Parse event IDs
 		var triggerIDs []string
 		if row.EventIDs != nil && *row.EventIDs != "" {
-			if err := json.Unmarshal([]byte(*row.EventIDs), &triggerIDs); err != nil {
-				l.Debug("invalid event IDs", "run_id", row.RunID, "error", err)
+			if w.isPostgres() {
+				// PostgreSQL: double-encoded JSON (a JSON string containing a JSON array)
+				var innerStr string
+				if err := json.Unmarshal([]byte(*row.EventIDs), &innerStr); err == nil {
+					_ = json.Unmarshal([]byte(innerStr), &triggerIDs)
+				}
+			} else {
+				// SQLite: plain JSON array
+				if err := json.Unmarshal([]byte(*row.EventIDs), &triggerIDs); err != nil {
+					l.Debug("invalid event IDs", "run_id", row.RunID, "error", err)
+				}
 			}
 		}
 
@@ -3254,6 +3271,18 @@ func newSpanRunsQueryBuilder(ctx context.Context, opt cqrs.GetTraceRunOpt) *runs
 // needsEventJoin checks if CEL expression references event.* fields
 func needsEventJoin(cel string) bool {
 	return strings.Contains(cel, "event.")
+}
+
+// parseDBTime parses time strings based on the database adapter
+func (w wrapper) parseDBTime(s string) (time.Time, error) {
+	if w.isPostgres() {
+		return time.Parse(time.RFC3339Nano, s)
+	}
+	// SQLite: strip monotonic clock suffix if present
+	if idx := strings.Index(s, " m="); idx != -1 {
+		s = s[:idx]
+	}
+	return time.Parse("2006-01-02 15:04:05.999999999 -0700 MST", s)
 }
 
 func isWaitForEventOutput(o map[string]any) bool {
