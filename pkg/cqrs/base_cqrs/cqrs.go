@@ -2824,62 +2824,97 @@ func (w wrapper) GetWorkerConnections(ctx context.Context, opt cqrs.GetWorkerCon
 func (w wrapper) GetSpanRuns(ctx context.Context, opt cqrs.GetTraceRunOpt) ([]*cqrs.TraceRun, error) {
 	l := logger.StdlibLogger(ctx)
 
-	// use evtIDs as post query filter
-	// evtIDs := []string{}
-	// expHandler, err := run.NewExpressionHandler(ctx,
-	// 	run.WithExpressionHandlerBlob(opt.Filter.CEL, "\n"),
-	// )
-	// if err != nil {
-	// 	return nil, err
-	// }
-	// if expHandler.HasEventFilters() {
-	// 	evts, err := w.GetEventsByExpressions(ctx, expHandler.EventExprList)
-	// 	if err != nil {
-	// 		return nil, err
-	// 	}
-	// 	for _, e := range evts {
-	// 		evtIDs = append(evtIDs, e.ID.String())
-	// 	}
-	// }
+	// Parse CEL expressions
+	var celFilters []sq.Expression
+	var useJoin bool
+
+	if opt.Filter.CEL != "" {
+		converter := run.SpanEventSQLiteConverter
+		if w.isPostgres() {
+			converter = run.SpanEventPostgresConverter
+		}
+
+		expHandler, err := run.NewExpressionHandler(ctx,
+			run.WithExpressionHandlerBlob(opt.Filter.CEL, "\n"),
+			run.WithExpressionSQLConverter(converter),
+		)
+		if err != nil {
+			return nil, err
+		}
+
+		if expHandler.HasFilters() {
+			celFilters, err = expHandler.ToSQLFilters(ctx)
+			if err != nil {
+				return nil, err
+			}
+			useJoin = needsEventJoin(opt.Filter.CEL)
+		}
+	}
 
 	builder := newSpanRunsQueryBuilder(ctx, opt)
 	filter := builder.filter
 	order := builder.order
 	resCursorLayout := builder.cursorLayout
 
-	// Query spans table directly, similar to how GetTraceRuns queries
-	// trace_runs
-	sql, args, err := sq.Dialect(w.dialect()).
-		From("spans").
-		Select(
-			"run_id",
-			"account_id",
-			"app_id",
-			"function_id",
-			"trace_id",
-			"dynamic_span_id",
-			"start_time",
-			"end_time",
-			"status",
-			"span_id",
-			"name",
-			"attributes",
-			"links",
-			"output",
-			"event_ids",
-			"input",
-		).
-		Where(sq.C("dynamic_span_id").In(
+	// Build query - use JOIN if CEL needs event data
+	var sqlQuery string
+	var args []interface{}
+	var err error
+
+	if useJoin {
+		// Add the dynamic_span_id filter for the join query
+		filter = append(filter, sq.L("spans.dynamic_span_id").In(
 			sq.Dialect(w.dialect()).Select("dynamic_span_id").Distinct().From("spans").Where(sq.C("name").Eq(meta.SpanNameRun)),
-		)).
-		Where(filter...).
-		Order(order...).
-		ToSQL()
-	if err != nil {
-		return nil, err
+		))
+		query, err := w.buildSpanEventJoinQuery(filter, celFilters, order, opt.Items)
+		if err != nil {
+			return nil, err
+		}
+		sqlQuery, args, err = query.ToSQL()
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		// Simple spans-only query with output filters
+		allFilters := append(filter, celFilters...)
+
+		q := sq.Dialect(w.dialect()).
+			From("spans").
+			Select(
+				"run_id",
+				"account_id",
+				"app_id",
+				"function_id",
+				"trace_id",
+				"dynamic_span_id",
+				"start_time",
+				"end_time",
+				"status",
+				"span_id",
+				"name",
+				"attributes",
+				"links",
+				"output",
+				"event_ids",
+				"input",
+			).
+			Where(sq.C("dynamic_span_id").In(
+				sq.Dialect(w.dialect()).Select("dynamic_span_id").Distinct().From("spans").Where(sq.C("name").Eq(meta.SpanNameRun)),
+			)).
+			Where(allFilters...).
+			Order(order...)
+
+		// Add LIMIT for pagination
+		if opt.Items > 0 {
+			q = q.Limit(uint(opt.Items + 1))
+		}
+		sqlQuery, args, err = q.ToSQL()
+		if err != nil {
+			return nil, err
+		}
 	}
 
-	rows, err := w.db.QueryContext(ctx, sql, args...)
+rows, err := w.db.QueryContext(ctx, sqlQuery, args...)
 	if err != nil {
 		return nil, err
 	}
