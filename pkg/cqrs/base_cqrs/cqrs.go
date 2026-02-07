@@ -2905,8 +2905,11 @@ func (w wrapper) GetSpanRuns(ctx context.Context, opt cqrs.GetTraceRunOpt) ([]*c
 			Order(order...)
 
 		// Add LIMIT for pagination
+		// Note: We fetch more rows than needed because multiple spans can belong
+		// to the same run (executor.run + EXTEND spans). We limit runs after grouping.
+		// The multiplier accounts for typical spans-per-run ratio.
 		if opt.Items > 0 {
-			q = q.Limit(uint(opt.Items + 1))
+			q = q.Limit(uint((opt.Items + 1) * 10))
 		}
 		sqlQuery, args, err = q.ToSQL()
 		if err != nil {
@@ -2914,7 +2917,7 @@ func (w wrapper) GetSpanRuns(ctx context.Context, opt cqrs.GetTraceRunOpt) ([]*c
 		}
 	}
 
-rows, err := w.db.QueryContext(ctx, sqlQuery, args...)
+	rows, err := w.db.QueryContext(ctx, sqlQuery, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -2941,7 +2944,9 @@ rows, err := w.db.QueryContext(ctx, sqlQuery, args...)
 
 	// Group spans by run_id and dynamic_span_id
 	runSpanMap := make(map[string]map[string][]*spanRow)
+	rowCount := 0
 	for rows.Next() {
+		rowCount++
 		var span spanRow
 		err := rows.Scan(
 			&span.RunID,
@@ -2972,6 +2977,12 @@ rows, err := w.db.QueryContext(ctx, sqlQuery, args...)
 		}
 		runSpanMap[span.RunID][span.DynamicSpanID] = append(runSpanMap[span.RunID][span.DynamicSpanID], &span)
 	}
+
+	l.Debug("GetSpanRuns query results",
+		"rows_scanned", rowCount,
+		"unique_run_ids", len(runSpanMap),
+		"cursor", opt.Cursor,
+		"requested_items", opt.Items)
 
 	// Convert grouped spans to TraceRuns
 	type runGroup struct {
@@ -3011,13 +3022,49 @@ rows, err := w.db.QueryContext(ctx, sqlQuery, args...)
 		}
 	}
 
-	// Sort by start_time DESC (newest first), then by run_id for stable ordering
+	// Sort by requested field and direction, with run_id as tie-breaker
+	// Default to start_time DESC if no order specified
+	sortField := enums.TraceRunTimeStartedAt
+	sortDesc := true
+	if len(opt.Order) > 0 {
+		sortField = opt.Order[0].Field
+		sortDesc = opt.Order[0].Direction == enums.TraceRunOrderDesc
+	}
+
 	sort.Slice(runGroups, func(i, j int) bool {
-		if runGroups[i].startTime.Equal(runGroups[j].startTime) {
+		var timeI, timeJ time.Time
+		switch sortField {
+		case enums.TraceRunTimeEndedAt:
+			// Use max end_time from spans in each group
+			for _, span := range runGroups[i].spans {
+				if span.EndTime != nil && span.EndTime.After(timeI) {
+					timeI = *span.EndTime
+				}
+			}
+			for _, span := range runGroups[j].spans {
+				if span.EndTime != nil && span.EndTime.After(timeJ) {
+					timeJ = *span.EndTime
+				}
+			}
+		default:
+			// Use start_time (already computed in runGroup)
+			timeI = runGroups[i].startTime
+			timeJ = runGroups[j].startTime
+		}
+
+		if timeI.Equal(timeJ) {
 			return runGroups[i].runID < runGroups[j].runID
 		}
-		return runGroups[i].startTime.After(runGroups[j].startTime)
+		if sortDesc {
+			return timeI.After(timeJ)
+		}
+		return timeI.Before(timeJ)
 	})
+
+	l.Debug("GetSpanRuns after grouping and sorting",
+		"run_groups_count", len(runGroups),
+		"sort_field", sortField,
+		"sort_desc", sortDesc)
 
 	res := []*cqrs.TraceRun{}
 	var count uint
@@ -3094,10 +3141,12 @@ rows, err := w.db.QueryContext(ctx, sqlQuery, args...)
 			for field := range resCursorLayout.Cursors {
 				switch field {
 				case "start_time":
-					c.Cursors[field] = cqrs.TraceCursor{Field: field, Value: startTime.UnixMilli()}
+					// Use microseconds for cursor precision to avoid filtering issues
+					// when multiple runs have start times within the same millisecond
+					c.Cursors[field] = cqrs.TraceCursor{Field: field, Value: startTime.UnixMicro()}
 				case "end_time":
 					if endTime != nil {
-						c.Cursors[field] = cqrs.TraceCursor{Field: field, Value: endTime.UnixMilli()}
+						c.Cursors[field] = cqrs.TraceCursor{Field: field, Value: endTime.UnixMicro()}
 					}
 				}
 			}
@@ -3173,9 +3222,12 @@ func newSpanRunsQueryBuilder(ctx context.Context, opt cqrs.GetTraceRunOpt) *runs
 		tsfield = "start_time"
 	}
 
-	// Convert time to Unix milliseconds to match spans storage format
-	filter = append(filter, sq.C(tsfield).Gte(opt.Filter.From))
-	filter = append(filter, sq.C(tsfield).Lt(opt.Filter.Until))
+	// Convert times to UTC to match spans storage format.
+	// Spans store timestamps as Go's time.Time string: "2025-07-13 19:32:24.939517 +0000 UTC m=+..."
+	// SQLite compares these as strings, so filter times must also serialize with "+0000 UTC" suffix.
+	// TODO: we should store this in a more standard format, or at minimum remove the monotonic portion
+	filter = append(filter, sq.C(tsfield).Gte(opt.Filter.From.UTC()))
+	filter = append(filter, sq.C(tsfield).Lt(opt.Filter.Until.UTC()))
 
 	// cursor
 	resCursorLayout := &cqrs.TracePageCursor{
@@ -3237,8 +3289,8 @@ func newSpanRunsQueryBuilder(ctx context.Context, opt cqrs.GetTraceRunOpt) *runs
 
 			if cursor := reqCursor.Find(field); cursor != nil {
 				// Build cursor condition for this field
-				// Convert int64 ms to time.Time for TIMESTAMPTZ column comparison
-				cursorTime := time.UnixMilli(cursor.Value)
+				// Convert int64 microseconds to time.Time in UTC for spans table comparison
+				cursorTime := time.UnixMicro(cursor.Value).UTC()
 				var baseCondition sq.Expression
 				if o.Direction == enums.TraceRunOrderAsc {
 					baseCondition = sq.C(field).Gt(cursorTime)
@@ -3262,7 +3314,7 @@ func newSpanRunsQueryBuilder(ctx context.Context, opt cqrs.GetTraceRunOpt) *runs
 					}
 
 					if nextCursor := reqCursor.Find(nextField); nextCursor != nil {
-						nextCursorTime := time.UnixMilli(nextCursor.Value)
+						nextCursorTime := time.UnixMicro(nextCursor.Value).UTC()
 						if opt.Order[j].Direction == enums.TraceRunOrderAsc {
 							equalityConditions = append(equalityConditions, sq.C(nextField).Gt(nextCursorTime))
 						} else {
@@ -3287,7 +3339,7 @@ func newSpanRunsQueryBuilder(ctx context.Context, opt cqrs.GetTraceRunOpt) *runs
 		}
 	}
 
-return &runsQueryBuilder{
+	return &runsQueryBuilder{
 		filter:       filter,
 		order:        order,
 		cursor:       reqCursor,
@@ -3310,31 +3362,33 @@ func (w wrapper) buildSpanEventJoinQuery(
 	dialect := sq.Dialect(w.dialect())
 
 	selectCols := []interface{}{
-		sq.I("spans.run_id"),
-		sq.I("spans.account_id"),
-		sq.I("spans.app_id"),
-		sq.I("spans.function_id"),
-		sq.I("spans.trace_id"),
-		sq.I("spans.dynamic_span_id"),
-		sq.I("spans.start_time"),
-		sq.I("spans.end_time"),
-		sq.I("spans.status"),
-		sq.I("spans.span_id"),
-		sq.I("spans.name"),
-		sq.I("spans.attributes"),
-		sq.I("spans.links"),
-		sq.I("spans.output"),
-		sq.I("spans.event_ids"),
-		sq.I("spans.input"),
+		"spans.run_id",
+		"spans.account_id",
+		"spans.app_id",
+		"spans.function_id",
+		"spans.trace_id",
+		"spans.dynamic_span_id",
+		"spans.start_time",
+		"spans.end_time",
+		"spans.status",
+		"spans.span_id",
+		"spans.name",
+		"spans.attributes",
+		"spans.links",
+		"spans.output",
+		"spans.event_ids",
+		"spans.input",
 	}
 
-	// SQLite: JOIN via json_each to unnest the event_ids array
-	query := dialect.
-		From(sq.T("spans")).
-		InnerJoin(sq.L("json_each(spans.event_ids) AS je"), sq.On(sq.L("1=1"))).
-		InnerJoin(sq.T("events"), sq.On(sq.L("je.value = events.event_id")))
-
 	allFilters := append(baseFilter, celFilters...)
+
+	// SQLite: JOIN via json_each to unnest the event_ids array
+	// json_each('') errors with "malformed JSON", so we use NULLIF to convert empty strings
+	// to NULL. json_each(NULL) safely returns no rows.
+	query := dialect.
+		From("spans").
+		InnerJoin(sq.L("json_each(NULLIF(spans.event_ids, '')) AS je"), sq.On(sq.L("1=1"))).
+		InnerJoin(sq.L("events"), sq.On(sq.L("je.value = events.event_id")))
 
 	q := query.
 		Select(selectCols...).

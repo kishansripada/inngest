@@ -461,11 +461,14 @@ func SpanEventSQLiteConverter(ctx context.Context, n *expr.Node) ([]sq.Expressio
 	}
 
 	// Handle searches on output.*
+	// Output can be either {"data": ...} for success or {"error": ...} for errors.
+	// We search both paths so output.message matches either case.
 	if strings.HasPrefix(ident, "output.") {
-		// Construct a path suitable for use with json_extract, i.e. output.x.y becomes $.x.y
 		fieldPath := strings.TrimPrefix(ident, "output.")
-		jsonPath := fmt.Sprintf("$.%s", fieldPath)
-		return handleSQLiteJSONFilter("spans.output", jsonPath, literal, op)
+		return handleSQLiteOutputFilter(fieldPath, literal, op)
+		// Alternative: only search $.data.fieldPath (doesn't match errors)
+		// jsonPath := fmt.Sprintf("$.data.%s", fieldPath)
+		// return handleSQLiteJSONFilter("spans.output", jsonPath, literal, op)
 	}
 
 	// TODO: are we guaranteed n has event at this point or could it be something else
@@ -476,28 +479,53 @@ func SpanEventSQLiteConverter(ctx context.Context, n *expr.Node) ([]sq.Expressio
 }
 
 func handleSQLiteJSONFilter(column, jsonPath string, literal interface{}, op string) ([]sq.Expression, error) {
-	// TODO:
-	//1. CAST expressions:
-	//sq.Cast(sq.I("column"), "NUMERIC")  // -> CAST("column" AS NUMERIC)
-	//sq.Cast(sq.L("json_extract(output, '$.count')"), "NUMERIC")  // -> CAST(json_extract(output, '$.count') AS NUMERIC)
-	//
-	//2. SQL Functions via Func():
-	//sq.Func("json_extract", sq.I("spans.output"), "$.count")  // -> json_extract("spans"."output", '$.count')
-	//
-	//However, there's no built-in support for PostgreSQL's ->> operator since that's an operator, not a function. For that you'd still need sq.L().
-	jsonExpr := fmt.Sprintf("json_extract(%s, '%s')", column, jsonPath)
+	// Use NULLIF to convert empty strings to NULL. json_extract(NULL, path) safely returns NULL.
+	// This handles the case where Go's string(nil) produces '' which is invalid JSON.
+	jsonExpr := fmt.Sprintf("json_extract(NULLIF(%s, ''), '%s')", column, jsonPath)
+
+	var filters []sq.Expression
+	var err error
 
 	switch v := literal.(type) {
 	case string:
-		return handleStringOp(jsonExpr, v, op)
+		filters, err = handleStringOp(jsonExpr, v, op)
 	case int64:
 		numExpr := fmt.Sprintf("CAST(%s AS NUMERIC)", jsonExpr)
-		return handleNumericOp(numExpr, v, op)
+		filters, err = handleNumericOp(numExpr, v, op)
 	case float64:
 		numExpr := fmt.Sprintf("CAST(%s AS NUMERIC)", jsonExpr)
-		return handleNumericOp(numExpr, v, op)
+		filters, err = handleNumericOp(numExpr, v, op)
+	default:
+		return nil, fmt.Errorf("unsupported literal type: %T", literal)
 	}
-	return nil, fmt.Errorf("unsupported literal type: %T", literal)
+
+	if err != nil {
+		return nil, err
+	}
+
+	return filters, nil
+}
+
+// handleSQLiteOutputFilter searches both $.data.fieldPath and $.error.fieldPath
+// since output can be {"data": ...} for success or {"error": ...} for errors.
+func handleSQLiteOutputFilter(fieldPath string, literal interface{}, op string) ([]sq.Expression, error) {
+	column := "spans.output"
+	dataPath := fmt.Sprintf("$.data.%s", fieldPath)
+	errorPath := fmt.Sprintf("$.error.%s", fieldPath)
+
+	dataFilters, err := handleSQLiteJSONFilter(column, dataPath, literal, op)
+	if err != nil {
+		return nil, err
+	}
+	errorFilters, err := handleSQLiteJSONFilter(column, errorPath, literal, op)
+	if err != nil {
+		return nil, err
+	}
+
+	// Match if either $.data.field or $.error.field matches
+	dataFilter := sq.And(dataFilters...)
+	errorFilter := sq.And(errorFilters...)
+	return []sq.Expression{sq.Or(dataFilter, errorFilter)}, nil
 }
 
 func handleStringOp(expr string, value string, op string) ([]sq.Expression, error) {
