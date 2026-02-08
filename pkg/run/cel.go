@@ -438,3 +438,8 @@ func SQLiteConverter(ctx context.Context, n *expr.Node) ([]sq.Expression, error)
 
 	return filters, nil
 }
+// SpanEventPostgresConverter converts CEL to SQL for runs CEL searches (PostgreSQL)
+// TODO: implement PostgreSQL support
+func SpanEventPostgresConverter(ctx context.Context, n *expr.Node) ([]sq.Expression, error) {
+	return nil, fmt.Errorf("PostgreSQL CEL filtering not yet implemented")
+}
