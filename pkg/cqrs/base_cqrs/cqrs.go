@@ -2853,68 +2853,85 @@ func (w wrapper) GetSpanRuns(ctx context.Context, opt cqrs.GetTraceRunOpt) ([]*c
 
 	builder := newSpanRunsQueryBuilder(ctx, opt)
 	filter := builder.filter
-	order := builder.order
 	resCursorLayout := builder.cursorLayout
+	// Define columns once for consistent query structure
+	selectCols := []interface{}{
+		"spans.run_id",
+		"spans.dynamic_span_id",
+		"spans.account_id",
+		"spans.app_id",
+		"spans.function_id",
+		"spans.trace_id",
+		sq.L("MIN(spans.start_time)").As("start_time"),
+		sq.L("MAX(spans.end_time)").As("end_time"),
+		// argmax: get status from span with latest end_time
+		sq.L(`(SELECT s2.status FROM spans s2
+			WHERE s2.run_id = spans.run_id AND s2.dynamic_span_id = spans.dynamic_span_id
+			ORDER BY s2.end_time DESC LIMIT 1)`).As("status"),
+		sq.L("MAX(spans.event_ids)").As("event_ids"),
+	}
 
-	// Build query - use JOIN if CEL needs event data
-	var sqlQuery string
-	var args []interface{}
-	var err error
+	groupByCols := []interface{}{
+		"spans.run_id",
+		"spans.dynamic_span_id",
+		"spans.account_id",
+		"spans.app_id",
+		"spans.function_id",
+		"spans.trace_id",
+	}
 
+	// Build ORDER BY for aggregated columns
+	var orderExprs []sqexp.OrderedExpression
+	for _, o := range opt.Order {
+		var aggExpr sqexp.LiteralExpression
+		switch o.Field {
+		case enums.TraceRunTimeQueuedAt, enums.TraceRunTimeStartedAt:
+			aggExpr = sq.L("MIN(spans.start_time)")
+		case enums.TraceRunTimeEndedAt:
+			aggExpr = sq.L("MAX(spans.end_time)")
+		default:
+			aggExpr = sq.L("MIN(spans.start_time)")
+		}
+		if o.Direction == enums.TraceRunOrderAsc {
+			orderExprs = append(orderExprs, aggExpr.Asc())
+		} else {
+			orderExprs = append(orderExprs, aggExpr.Desc())
+		}
+	}
+	if len(orderExprs) == 0 {
+		orderExprs = append(orderExprs, sq.L("MIN(spans.start_time)").Desc())
+	}
+	orderExprs = append(orderExprs, sq.C("run_id").Asc())
+
+	// Build base query
+	q := sq.Dialect(w.dialect()).From("spans")
+
+	// Conditionally add JOINs for event.* CEL filtering
 	if useJoin {
-		// Add the dynamic_span_id filter for the join query
-		filter = append(filter, sq.L("spans.dynamic_span_id").In(
+		// SQLite: JOIN via json_each to unnest the event_ids array
+		// json_each('') errors with "malformed JSON", so we use NULLIF to convert empty strings
+		// to NULL. json_each(NULL) safely returns no rows.
+		q = q.InnerJoin(sq.L("json_each(NULLIF(spans.event_ids, '')) AS je"), sq.On(sq.L("1=1"))).
+			InnerJoin(sq.L("events"), sq.On(sq.L("je.value = events.event_id")))
+	}
+
+	// Apply select, filters, group by, order, and limit
+	allFilters := append(filter, celFilters...)
+	q = q.Select(selectCols...).
+		Where(sq.L("spans.dynamic_span_id").In(
 			sq.Dialect(w.dialect()).Select("dynamic_span_id").Distinct().From("spans").Where(sq.C("name").Eq(meta.SpanNameRun)),
-		))
-		query, err := w.buildSpanEventJoinQuery(filter, celFilters, order, opt.Items)
-		if err != nil {
-			return nil, err
-		}
-		sqlQuery, args, err = query.ToSQL()
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		// Simple spans-only query with output filters
-		allFilters := append(filter, celFilters...)
+		)).
+		Where(allFilters...).
+		GroupBy(groupByCols...).
+		Order(orderExprs...)
 
-		q := sq.Dialect(w.dialect()).
-			From("spans").
-			Select(
-				"run_id",
-				"account_id",
-				"app_id",
-				"function_id",
-				"trace_id",
-				"dynamic_span_id",
-				"start_time",
-				"end_time",
-				"status",
-				"span_id",
-				"name",
-				"attributes",
-				"links",
-				"output",
-				"event_ids",
-				"input",
-			).
-			Where(sq.C("dynamic_span_id").In(
-				sq.Dialect(w.dialect()).Select("dynamic_span_id").Distinct().From("spans").Where(sq.C("name").Eq(meta.SpanNameRun)),
-			)).
-			Where(allFilters...).
-			Order(order...)
+	if opt.Items > 0 {
+		q = q.Limit(uint(opt.Items + 1))
+	}
 
-		// Add LIMIT for pagination
-		// Note: We fetch more rows than needed because multiple spans can belong
-		// to the same run (executor.run + EXTEND spans). We limit runs after grouping.
-		// The multiplier accounts for typical spans-per-run ratio.
-		if opt.Items > 0 {
-			q = q.Limit(uint((opt.Items + 1) * 10))
-		}
-		sqlQuery, args, err = q.ToSQL()
-		if err != nil {
-			return nil, err
-		}
+	sqlQuery, args, err := q.ToSQL()
+	if err != nil {
+		return nil, err
 	}
 
 	rows, err := w.db.QueryContext(ctx, sqlQuery, args...)
@@ -2922,206 +2939,95 @@ func (w wrapper) GetSpanRuns(ctx context.Context, opt cqrs.GetTraceRunOpt) ([]*c
 		return nil, err
 	}
 
-	// Define span row structure for scanning
-	type spanRow struct {
+	// Row structure for aggregated results
+	// Note: MIN/MAX on text columns return text in SQLite, so we scan as strings
+	type aggRow struct {
 		RunID         string
+		DynamicSpanID string
 		AccountID     string
 		AppID         string
 		FunctionID    string
 		TraceID       string
-		DynamicSpanID string
-		StartTime     time.Time
-		EndTime       *time.Time
+		StartTime     string  // MIN(start_time) returns text
+		EndTime       *string // MAX(end_time) returns text
 		Status        *string
-		SpanID        string
-		Name          string
-		Attributes    *string
-		Links         *string
-		Output        *string
 		EventIDs      *string
-		Input         *string
 	}
 
-	// Group spans by run_id and dynamic_span_id
-	runSpanMap := make(map[string]map[string][]*spanRow)
-	rowCount := 0
+	res := []*cqrs.TraceRun{}
+	var count uint
+
 	for rows.Next() {
-		rowCount++
-		var span spanRow
+		var row aggRow
 		err := rows.Scan(
-			&span.RunID,
-			&span.AccountID,
-			&span.AppID,
-			&span.FunctionID,
-			&span.TraceID,
-			&span.DynamicSpanID,
-			&span.StartTime,
-			&span.EndTime,
-			&span.Status,
-			&span.SpanID,
-			&span.Name,
-			&span.Attributes,
-			&span.Links,
-			&span.Output,
-			&span.EventIDs,
-			&span.Input,
+			&row.RunID,
+			&row.DynamicSpanID,
+			&row.AccountID,
+			&row.AppID,
+			&row.FunctionID,
+			&row.TraceID,
+			&row.StartTime,
+			&row.EndTime,
+			&row.Status,
+			&row.EventIDs,
 		)
 		if err != nil {
 			return nil, err
 		}
 
-		// TODO Event ID filtering based on CEL filtering
-
-		if runSpanMap[span.RunID] == nil {
-			runSpanMap[span.RunID] = make(map[string][]*spanRow)
+		// Parse times from string format stored by Go's time.Time
+		// Format: "2025-07-13 19:32:24.939517 +0000 UTC m=+3187.022730001"
+		// Strip monotonic clock reading (everything after " m=") before parsing
+		startTimeStr := row.StartTime
+		if idx := strings.Index(startTimeStr, " m="); idx != -1 {
+			startTimeStr = startTimeStr[:idx]
 		}
-		runSpanMap[span.RunID][span.DynamicSpanID] = append(runSpanMap[span.RunID][span.DynamicSpanID], &span)
-	}
-
-	l.Debug("GetSpanRuns query results",
-		"rows_scanned", rowCount,
-		"unique_run_ids", len(runSpanMap),
-		"cursor", opt.Cursor,
-		"requested_items", opt.Items)
-
-	// Convert grouped spans to TraceRuns
-	type runGroup struct {
-		runID         string
-		dynamicSpanID string
-		spans         []*spanRow
-		startTime     time.Time
-	}
-
-	// Collect all run groups first
-	var runGroups []runGroup
-	for runID, spanGroups := range runSpanMap {
-		for dynamicSpanID, spans := range spanGroups {
-			if len(spans) == 0 {
-				continue
+		startTime, err := time.Parse("2006-01-02 15:04:05.999999999 -0700 MST", startTimeStr)
+		if err != nil {
+			l.Debug("invalid start_time", "start_time", row.StartTime, "error", err)
+			continue
+		}
+		var endTime *time.Time
+		if row.EndTime != nil && *row.EndTime != "" {
+			endTimeStr := *row.EndTime
+			if idx := strings.Index(endTimeStr, " m="); idx != -1 {
+				endTimeStr = endTimeStr[:idx]
 			}
-			// Find earliest start time for sorting
-			startTime := spans[0].StartTime
-			for _, span := range spans {
-				if span.StartTime.Before(startTime) {
-					startTime = span.StartTime
-				}
+			if t, err := time.Parse("2006-01-02 15:04:05.999999999 -0700 MST", endTimeStr); err == nil {
+				endTime = &t
 			}
-
-			// order the spans by start time too so that we process each
-			// update step-by-step as they happened
-			sort.Slice(spans, func(i, j int) bool {
-				return spans[i].StartTime.Before(spans[j].StartTime)
-			})
-
-			runGroups = append(runGroups, runGroup{
-				runID:         runID,
-				dynamicSpanID: dynamicSpanID,
-				spans:         spans,
-				startTime:     startTime,
-			})
 		}
-	}
-
-	// Sort by requested field and direction, with run_id as tie-breaker
-	// Default to start_time DESC if no order specified
-	sortField := enums.TraceRunTimeStartedAt
-	sortDesc := true
-	if len(opt.Order) > 0 {
-		sortField = opt.Order[0].Field
-		sortDesc = opt.Order[0].Direction == enums.TraceRunOrderDesc
-	}
-
-	sort.Slice(runGroups, func(i, j int) bool {
-		var timeI, timeJ time.Time
-		switch sortField {
-		case enums.TraceRunTimeEndedAt:
-			// Use max end_time from spans in each group
-			for _, span := range runGroups[i].spans {
-				if span.EndTime != nil && span.EndTime.After(timeI) {
-					timeI = *span.EndTime
-				}
-			}
-			for _, span := range runGroups[j].spans {
-				if span.EndTime != nil && span.EndTime.After(timeJ) {
-					timeJ = *span.EndTime
-				}
-			}
-		default:
-			// Use start_time (already computed in runGroup)
-			timeI = runGroups[i].startTime
-			timeJ = runGroups[j].startTime
-		}
-
-		if timeI.Equal(timeJ) {
-			return runGroups[i].runID < runGroups[j].runID
-		}
-		if sortDesc {
-			return timeI.After(timeJ)
-		}
-		return timeI.Before(timeJ)
-	})
-
-	l.Debug("GetSpanRuns after grouping and sorting",
-		"run_groups_count", len(runGroups),
-		"sort_field", sortField,
-		"sort_desc", sortDesc)
-
-	res := []*cqrs.TraceRun{}
-	var count uint
-
-	for _, group := range runGroups {
-		spans := group.spans
-
-		// Use first span for metadata (they should all have the same metadata)
-		firstSpan := spans[0]
 
 		// Parse UUIDs
-		accountUUID, err := uuid.Parse(firstSpan.AccountID)
+		accountUUID, err := uuid.Parse(row.AccountID)
 		if err != nil {
-			l.Debug("invalid account ID", "account_id", firstSpan.AccountID, "error", err)
+			l.Debug("invalid account ID", "account_id", row.AccountID, "error", err)
 			continue
 		}
-		appUUID, err := uuid.Parse(firstSpan.AppID)
+		appUUID, err := uuid.Parse(row.AppID)
 		if err != nil {
-			l.Debug("invalid app ID", "app_id", firstSpan.AppID, "error", err)
+			l.Debug("invalid app ID", "app_id", row.AppID, "error", err)
 			continue
 		}
-		functionUUID, err := uuid.Parse(firstSpan.FunctionID)
+		functionUUID, err := uuid.Parse(row.FunctionID)
 		if err != nil {
-			l.Debug("invalid function ID", "function_id", firstSpan.FunctionID, "error", err)
+			l.Debug("invalid function ID", "function_id", row.FunctionID, "error", err)
 			continue
 		}
 
-		// Find min start_time and max end_time across all spans in this group
-		startTime := spans[0].StartTime
-		var endTime *time.Time
+		// Parse status
 		status := enums.RunStatusRunning
+		if row.Status != nil && *row.Status != "" {
+			if stepStatus, err := enums.StepStatusString(*row.Status); err == nil {
+				status = enums.StepStatusToRunStatus(stepStatus)
+			}
+		}
+
+		// Parse event IDs
 		var triggerIDs []string
-
-		for _, span := range spans {
-			if span.StartTime.Before(startTime) {
-				startTime = span.StartTime
-			}
-			if span.EndTime != nil && (endTime == nil || span.EndTime.After(*endTime)) {
-				endTime = span.EndTime
-			}
-			// Get the latest non-empty status
-			if span.Status != nil && *span.Status != "" {
-				// Convert StepStatus string to RunStatus enum
-				if stepStatus, err := enums.StepStatusString(*span.Status); err == nil && stepStatus != enums.StepStatusUnknown {
-					status = enums.StepStatusToRunStatus(stepStatus)
-				}
-			}
-
-			if span.EventIDs != nil && *span.EventIDs != "" {
-				// Event IDs are a stringified JSON array of strings. Unpack
-				// them here.
-				var eids []string
-				if err := json.Unmarshal([]byte(*span.EventIDs), &eids); err == nil {
-					triggerIDs = append(triggerIDs, eids...)
-				} else {
-					l.Debug("invalid event IDs in span", "run_id", span.RunID, "dynamic_span_id", span.DynamicSpanID, "error", err)
-				}
+		if row.EventIDs != nil && *row.EventIDs != "" {
+			if err := json.Unmarshal([]byte(*row.EventIDs), &triggerIDs); err != nil {
+				l.Debug("invalid event IDs", "run_id", row.RunID, "error", err)
 			}
 		}
 
@@ -3135,14 +3041,12 @@ func (w wrapper) GetSpanRuns(ctx context.Context, opt cqrs.GetTraceRunOpt) ([]*c
 		var cursor string
 		if resCursorLayout != nil {
 			c := &cqrs.TracePageCursor{
-				ID:      group.runID,
+				ID:      row.RunID,
 				Cursors: map[string]cqrs.TraceCursor{},
 			}
 			for field := range resCursorLayout.Cursors {
 				switch field {
 				case "start_time":
-					// Use microseconds for cursor precision to avoid filtering issues
-					// when multiple runs have start times within the same millisecond
 					c.Cursors[field] = cqrs.TraceCursor{Field: field, Value: startTime.UnixMicro()}
 				case "end_time":
 					if endTime != nil {
@@ -3157,11 +3061,11 @@ func (w wrapper) GetSpanRuns(ctx context.Context, opt cqrs.GetTraceRunOpt) ([]*c
 
 		traceRun := &cqrs.TraceRun{
 			AccountID:   accountUUID,
-			WorkspaceID: accountUUID, // Using account ID as workspace ID for now
+			WorkspaceID: accountUUID,
 			AppID:       appUUID,
 			FunctionID:  functionUUID,
-			TraceID:     firstSpan.TraceID,
-			RunID:       group.runID,
+			TraceID:     row.TraceID,
+			RunID:       row.RunID,
 			QueuedAt:    startTime,
 			StartedAt:   startTime,
 			Duration:    duration,
@@ -3345,64 +3249,6 @@ func newSpanRunsQueryBuilder(ctx context.Context, opt cqrs.GetTraceRunOpt) *runs
 		cursor:       reqCursor,
 		cursorLayout: resCursorLayout,
 	}
-}
-
-// buildSpanEventJoinQuery creates a query that JOINs spans with events
-// for CEL filtering that needs event data
-func (w wrapper) buildSpanEventJoinQuery(
-	baseFilter []sq.Expression,
-	celFilters []sq.Expression,
-	order []sqexp.OrderedExpression,
-	limit uint,
-) (*sq.SelectDataset, error) {
-	if w.isPostgres() {
-		return nil, fmt.Errorf("PostgreSQL span-event JOIN queries not yet implemented")
-	}
-
-	dialect := sq.Dialect(w.dialect())
-
-	selectCols := []interface{}{
-		"spans.run_id",
-		"spans.account_id",
-		"spans.app_id",
-		"spans.function_id",
-		"spans.trace_id",
-		"spans.dynamic_span_id",
-		"spans.start_time",
-		"spans.end_time",
-		"spans.status",
-		"spans.span_id",
-		"spans.name",
-		"spans.attributes",
-		"spans.links",
-		"spans.output",
-		"spans.event_ids",
-		"spans.input",
-	}
-
-	allFilters := append(baseFilter, celFilters...)
-
-	// SQLite: JOIN via json_each to unnest the event_ids array
-	// json_each('') errors with "malformed JSON", so we use NULLIF to convert empty strings
-	// to NULL. json_each(NULL) safely returns no rows.
-	query := dialect.
-		From("spans").
-		InnerJoin(sq.L("json_each(NULLIF(spans.event_ids, '')) AS je"), sq.On(sq.L("1=1"))).
-		InnerJoin(sq.L("events"), sq.On(sq.L("je.value = events.event_id")))
-
-	q := query.
-		Select(selectCols...).
-		Where(allFilters...).
-		GroupBy(selectCols...).
-		Order(order...)
-
-	// Add LIMIT to avoid loading all rows
-	if limit > 0 {
-		// Fetch limit+1 to detect if there are more pages
-		q = q.Limit(uint(limit + 1))
-	}
-
-	return q, nil
 }
 
 // needsEventJoin checks if CEL expression references event.* fields
