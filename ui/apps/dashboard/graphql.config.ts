@@ -56,9 +56,9 @@ const graphqlConfig = {
               SearchObject: 'unknown',
               SegmentType: 'unknown',
               SpanMetadataKind:
-                '@inngest/components/RunDetailsV3/types#SpanMetadataKind',
+                '@inngest/components/types/metadata#SpanMetadataKind',
               SpanMetadataScope:
-                '@inngest/components/RunDetailsV3/types#SpanMetadataScope',
+                '@inngest/components/types/metadata#SpanMetadataScope',
               SpanMetadataValues: 'Record<string, any>',
               Time: 'string',
               Timerange: 'unknown',
