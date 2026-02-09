@@ -792,6 +792,8 @@ export type RunTraceSpan = {
   queuedAt: Scalars['Time'];
   run: FunctionRun;
   runID: Scalars['ULID'];
+  skipExistingRunID: Maybe<Scalars['String']>;
+  skipReason: Maybe<Scalars['String']>;
   spanID: Scalars['String'];
   startedAt: Maybe<Scalars['Time']>;
   status: RunTraceSpanStatus;
@@ -816,6 +818,7 @@ export enum RunTraceSpanStatus {
   Failed = 'FAILED',
   Queued = 'QUEUED',
   Running = 'RUNNING',
+  Skipped = 'SKIPPED',
   Waiting = 'WAITING',
 }
 
@@ -2231,11 +2234,8 @@ export type GetEventV2RunsQuery = {
       function: { __typename?: 'Function'; name: string; slug: string };
       trace: {
         __typename?: 'RunTraceSpan';
-        metadata: Array<{
-          __typename?: 'SpanMetadata';
-          kind: any;
-          values: any;
-        }>;
+        skipReason: string | null;
+        skipExistingRunID: string | null;
       } | null;
     }>;
   };

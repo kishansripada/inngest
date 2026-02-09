@@ -1,19 +1,5 @@
 import type { SpanMetadata } from '../types/metadata';
 
-// Re-export metadata types from shared location for backwards compatibility
-export type {
-  SpanMetadata,
-  SpanMetadataInngestAI,
-  SpanMetadataInngestHTTP,
-  SpanMetadataInngestSkip,
-  SpanMetadataInngestWarnings,
-  SpanMetadataKind,
-  SpanMetadataKindUserland,
-  SpanMetadataScope,
-  SpanMetadataUnknown,
-  SpanMetadataUserland,
-} from '../types/metadata';
-
 export type Trace = {
   attempts: number | null;
   childrenSpans?: Trace[];

@@ -53,7 +53,9 @@ type RunTraceSpan struct {
 	DebugRunID     *ulid.ULID         `json:"debugRunID,omitempty"`
 	DebugSessionID *ulid.ULID         `json:"debugSessionID,omitempty"`
 	DebugPaused    bool               `json:"debugPaused"`
-	Metadata       []*SpanMetadata    `json:"metadata,omitempty"`
+	SkipReason        *string            `json:"skipReason,omitempty"`
+	SkipExistingRunID *string            `json:"skipExistingRunID,omitempty"`
+	Metadata          []*SpanMetadata    `json:"metadata,omitempty"`
 
 	// Internal fields not exposed over GraphQL.
 	SpanTypeName string
@@ -61,5 +63,5 @@ type RunTraceSpan struct {
 }
 
 func RunTraceEnded(s RunTraceSpanStatus) bool {
-	return s == RunTraceSpanStatusCompleted || s == RunTraceSpanStatusCancelled || s == RunTraceSpanStatusFailed
+	return s == RunTraceSpanStatusCompleted || s == RunTraceSpanStatusCancelled || s == RunTraceSpanStatusFailed || s == RunTraceSpanStatusSkipped
 }

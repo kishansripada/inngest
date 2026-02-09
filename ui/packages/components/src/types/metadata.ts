@@ -2,7 +2,6 @@ export type SpanMetadataKind =
   | 'inngest.http'
   | 'inngest.ai'
   | 'inngest.warnings'
-  | 'inngest.skip'
   | SpanMetadataKindUserland;
 
 export type SpanMetadataKindUserland = `userland.${string}`;
@@ -13,7 +12,6 @@ export type SpanMetadata =
   | SpanMetadataInngestAI
   | SpanMetadataInngestHTTP
   | SpanMetadataInngestWarnings
-  | SpanMetadataInngestSkip
   | SpanMetadataUserland
   | SpanMetadataUnknown;
 
@@ -53,16 +51,6 @@ export type SpanMetadataInngestWarnings = {
   values: Record<string, string>;
 };
 
-export type SpanMetadataInngestSkip = {
-  scope: 'run';
-  kind: 'inngest.skip';
-  updatedAt: string;
-  values: {
-    reason?: string;
-    existing_run_id?: string;
-  };
-};
-
 export type SpanMetadataUserland = {
   scope: SpanMetadataScope;
   kind: SpanMetadataKindUserland;
@@ -76,7 +64,3 @@ export type SpanMetadataUnknown = {
   updatedAt: string;
   values: Record<string, unknown>;
 };
-
-export function isSpanMetadataSkip(metadata: SpanMetadata): metadata is SpanMetadataInngestSkip {
-  return metadata.kind === 'inngest.skip';
-}

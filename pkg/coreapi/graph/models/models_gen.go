@@ -964,6 +964,7 @@ const (
 	RunTraceSpanStatusCompleted RunTraceSpanStatus = "COMPLETED"
 	RunTraceSpanStatusWaiting   RunTraceSpanStatus = "WAITING"
 	RunTraceSpanStatusCancelled RunTraceSpanStatus = "CANCELLED"
+	RunTraceSpanStatusSkipped   RunTraceSpanStatus = "SKIPPED"
 )
 
 var AllRunTraceSpanStatus = []RunTraceSpanStatus{
@@ -973,11 +974,12 @@ var AllRunTraceSpanStatus = []RunTraceSpanStatus{
 	RunTraceSpanStatusCompleted,
 	RunTraceSpanStatusWaiting,
 	RunTraceSpanStatusCancelled,
+	RunTraceSpanStatusSkipped,
 }
 
 func (e RunTraceSpanStatus) IsValid() bool {
 	switch e {
-	case RunTraceSpanStatusFailed, RunTraceSpanStatusQueued, RunTraceSpanStatusRunning, RunTraceSpanStatusCompleted, RunTraceSpanStatusWaiting, RunTraceSpanStatusCancelled:
+	case RunTraceSpanStatusFailed, RunTraceSpanStatusQueued, RunTraceSpanStatusRunning, RunTraceSpanStatusCompleted, RunTraceSpanStatusWaiting, RunTraceSpanStatusCancelled, RunTraceSpanStatusSkipped:
 		return true
 	}
 	return false

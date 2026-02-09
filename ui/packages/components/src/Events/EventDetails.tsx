@@ -5,7 +5,6 @@ import { Skeleton } from '@inngest/components/Skeleton';
 import { Time } from '@inngest/components/Time';
 import { usePrettyJson } from '@inngest/components/hooks/usePrettyJson';
 import { type Event } from '@inngest/components/types/event';
-import { isSpanMetadataSkip } from '@inngest/components/types/metadata';
 import { cn } from '@inngest/components/utils/classNames';
 import { LINE_HEIGHT } from '@inngest/components/utils/monaco';
 import { devServerURL, useDevServer } from '@inngest/components/utils/useDevServer';
@@ -331,30 +330,26 @@ export function EventDetails({
                               />
                             )}
                           </div>
-                          {run.status === 'SKIPPED' &&
-                            (() => {
-                              const skipMeta = run.metadata?.find(isSpanMetadataSkip);
-                              return (
-                                <p className="text-subtle text-xs">
-                                  {skipMeta?.values.existing_run_id ? (
-                                    <>
-                                      <TanstackLink
-                                        to={pathCreator.runPopout({
-                                          runID: skipMeta.values.existing_run_id,
-                                        })}
-                                        className="text-link hover:underline"
-                                        onClick={(e) => e.stopPropagation()}
-                                      >
-                                        Another run
-                                      </TanstackLink>
-                                      {' already in progress'}
-                                    </>
-                                  ) : (
-                                    formatSkipReason(skipMeta?.values.reason)
-                                  )}
-                                </p>
-                              );
-                            })()}
+                          {run.status === 'SKIPPED' && (
+                            <p className="text-subtle text-xs">
+                              {run.skipExistingRunID ? (
+                                <>
+                                  <TanstackLink
+                                    to={pathCreator.runPopout({
+                                      runID: run.skipExistingRunID,
+                                    })}
+                                    className="text-link hover:underline"
+                                    onClick={(e) => e.stopPropagation()}
+                                  >
+                                    Another run
+                                  </TanstackLink>
+                                  {' already in progress'}
+                                </>
+                              ) : (
+                                formatSkipReason(run.skipReason)
+                              )}
+                            </p>
+                          )}
                         </div>
                       </div>
                       <RiArrowRightSLine className="text-muted h-5 shrink-0" />

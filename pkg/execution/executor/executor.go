@@ -1068,7 +1068,7 @@ func (e *executor) schedule(
 	//
 	throttle := queue.GetThrottleConfig(ctx, req.Function.ID, req.Function.Throttle, evtMap)
 
-	// Track skip reason and context for metadata
+	// Track skip reason and context for span attributes
 	var skipReason enums.SkipReason
 	var singletonSkipRunID *ulid.ULID
 
@@ -1224,6 +1224,14 @@ func (e *executor) schedule(
 		&status,
 	)
 
+	if skipReason != enums.SkipReasonNone {
+		meta.AddAttr(runSpanOpts.Attributes, meta.Attrs.SkipReason, &skipReason)
+		if singletonSkipRunID != nil {
+			existingRunID := singletonSkipRunID.String()
+			meta.AddAttr(runSpanOpts.Attributes, meta.Attrs.SkipExistingRunID, &existingRunID)
+		}
+	}
+
 	// Always the root span.
 	runSpanRef, err = e.tracerProvider.CreateDroppableSpan(
 		ctx,
@@ -1235,21 +1243,8 @@ func (e *executor) schedule(
 		l.Debug("error creating run span", "error", err)
 	}
 
-	// If the function is being skipped, create skip metadata and end.
+	// If the function is being skipped, send spans and handle skip.
 	if skipReason != enums.SkipReasonNone {
-		if _, err := tracing.CreateMetadataSpan(
-			ctx,
-			e.tracerProvider,
-			runSpanRef.Ref,
-			"executor.Schedule.Skip",
-			pkgName,
-			&metadata,
-			extractors.NewSkipMetadata(skipReason, singletonSkipRunID),
-			enums.MetadataScopeRun,
-		); err != nil {
-			l.Warn("error creating skip metadata span", "error", err)
-		}
-
 		sendSpans()
 		return e.handleFunctionSkipped(ctx, req, metadata, evts, skipReason)
 	}

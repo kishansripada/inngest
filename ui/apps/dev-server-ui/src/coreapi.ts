@@ -630,10 +630,8 @@ export const GET_EVENT_RUNS = gql`
           slug
         }
         trace(preview: true) {
-          metadata {
-            kind
-            values
-          }
+          skipReason
+          skipExistingRunID
         }
       }
     }

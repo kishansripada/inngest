@@ -1,7 +1,5 @@
 import { useCallback } from 'react';
 
-import type { SpanMetadata } from '@inngest/components/types/metadata';
-
 import { client } from '@/store/baseApi';
 import {
   GetEventV2Document,
@@ -112,7 +110,8 @@ export function useEventRuns() {
         id: run.id,
         completedAt: run.endedAt ? new Date(run.endedAt) : undefined,
         startedAt: run.startedAt ? new Date(run.startedAt) : undefined,
-        metadata: run.trace?.metadata as SpanMetadata[] | undefined,
+        skipReason: run.trace?.skipReason ?? undefined,
+        skipExistingRunID: run.trace?.skipExistingRunID ?? undefined,
       })),
     };
   }, []);

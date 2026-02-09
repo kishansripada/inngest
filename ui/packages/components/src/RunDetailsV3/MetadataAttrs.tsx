@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 
 import { ElementWrapper, TextElement, TimeElement } from '../DetailsCard/Element';
-import type { SpanMetadata, SpanMetadataKind } from './types';
+import type { SpanMetadata, SpanMetadataKind } from '../types/metadata';
 
 const inngestKindLabels: Record<string, string> = {
   ai: 'AI Metadata',
